@@ -21,7 +21,19 @@ __global__ void histogram_naive(const unsigned char *data, unsigned int *hist,
 
 __global__ void histogram_priv(const unsigned char *data, unsigned int *hist,
                                int n) {
-    // TODO：从这里开始写（shared memory 私有化版本）
+    __shared__ unsigned int buf[BINS];
+    int tid = threadIdx.x;
+    int i = blockIdx.x * blockDim.x + tid;
+    if (tid < BINS) buf[tid] = 0;
+    __syncthreads();
+    int stride = blockDim.x * gridDim.x;
+    for (; i < n; i += stride) {
+        atomicAdd(&buf[data[i]], 1u);
+    }
+    __syncthreads();
+    if (tid < BINS) {
+        atomicAdd(&hist[tid], buf[tid]);
+    }
 }
 
 // ---------------- 以下是判测与计时，不要修改 ----------------

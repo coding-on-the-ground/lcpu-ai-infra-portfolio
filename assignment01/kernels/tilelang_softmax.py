@@ -24,5 +24,50 @@ import tilelang
 import tilelang.language as T
 
 
+_KERNEL_CACHE = {}
+
+
+def make_softmax(M, N, block_M=1, threads=128):
+    width = 1 << (N - 1).bit_length()
+
+    @T.prim_func
+    def softmax_kernel(
+        X: T.Tensor((M, N), "float32"),
+        Y: T.Tensor((M, N), "float32"),
+    ):
+        with T.Kernel(
+            T.ceildiv(M, block_M),
+            threads=threads,
+        ) as (by,):
+            X_local = T.alloc_fragment((block_M, width), "float32")
+            Y_local = T.alloc_fragment((block_M, width), "float32")
+
+            for i, j in T.Parallel(block_M, width):
+                X_local[i, j] = T.if_then_else(
+                    j < N,
+                    X[by * block_M + i, j],
+                    -T.infinity("float32"),
+                )
+
+            row_max = T.alloc_fragment((block_M,), "float32")
+            T.reduce_max(X_local, row_max, dim=1)
+            for i, j in T.Parallel(block_M, width):
+                X_local[i, j] = T.exp(X_local[i, j] - row_max[i])
+
+            row_sum = T.alloc_fragment((block_M,), "float32")
+            T.reduce_sum(X_local, row_sum, dim=1)
+            for i, j in T.Parallel(block_M, width):
+                Y_local[i, j] = X_local[i, j] / row_sum[i]
+            for i, j in T.Parallel(block_M, width):
+                if j < N:
+                    Y[by * block_M + i, j] = Y_local[i, j]
+
+    return softmax_kernel
+
+
 def softmax(x: torch.Tensor) -> torch.Tensor:
-    raise NotImplementedError("从这里开始写")
+    M, N = x.shape
+    key = (M, N)
+    if key not in _KERNEL_CACHE:
+        _KERNEL_CACHE[key] = tilelang.compile(make_softmax(M, N), out_idx=[1])
+    return _KERNEL_CACHE[key](x)

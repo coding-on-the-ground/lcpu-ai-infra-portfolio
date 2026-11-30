@@ -31,7 +31,6 @@ void launch_fwd(
     constexpr int CHUNK = 16;
 
     using K1L = K1Layouts<D, CHUNK>;
-    using K2L = K2Layouts<D, CHUNK>;
     using WS = WorkspaceSizes<CHUNK, D>;
 
     // TMA layouts for Kernel 1
@@ -41,10 +40,6 @@ void launch_fwd(
     using TMAVOLayout = typename K1L::TMAVOLayout;
     using TMALMLayout = typename K1L::TMALMLayout;
     using TMAGTotalSmemLayout = typename K1L::TMAGTotalSmemLayout;
-
-    // TMA layouts for Kernel 2
-    using TMAStateSmemLayout = typename K2L::TMAStateSmemLayout;
-    using TMAFP32StateSmemLayout = typename K2L::TMAFP32StateSmemLayout;
 
     // --- gmem layouts for original tensors
     auto gmem_layout = make_layout(make_shape(H, T_total, D), make_stride(D, D * H, 1));
@@ -102,47 +97,6 @@ void launch_fwd(
     auto tma_store_ws_inv = make_tma_copy(SM90_TMA_STORE{}, m_ws_inv, TMALMLayout{});
     auto tma_store_ws_mqk = make_tma_copy(SM90_TMA_STORE{}, m_ws_mqk, TMALMLayout{});
 
-    // --- TMA descriptors for Kernel 2 (loads: v,beta,workspace; load/store: state,out)
-    auto tma_load_v     = make_tma_copy(SM90_TMA_LOAD{}, m_v, TMAVOLayout{});
-    auto tma_load_beta2 = make_tma_copy(SM90_TMA_LOAD{}, m_beta, TMABetaSmemLayout{});
-
-    auto tma_load_ws_kd  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kd, TMAVOLayout{});
-    auto tma_load_ws_qd  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_qd, TMAVOLayout{});
-    auto tma_load_ws_kr  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kr, TMAVOLayout{});
-    auto tma_load_ws_gt  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt, TMAGTotalSmemLayout{});
-    auto tma_load_ws_inv = make_tma_copy(SM90_TMA_LOAD{}, m_ws_inv, TMALMLayout{});
-    auto tma_load_ws_mqk = make_tma_copy(SM90_TMA_LOAD{}, m_ws_mqk, TMALMLayout{});
-
-    auto tma_store_out = make_tma_copy(SM90_TMA_STORE{}, m_out, TMAVOLayout{});
-
-    // --- State TMA descriptors (conditional on HasStateIn/HasStateOut and StateFP32)
-    auto make_state_tma = [&]() {
-        if constexpr (StateFP32) {
-            // FP32 state TMA descriptors
-            auto m_initial_fp32 = make_tensor(
-                make_gmem_ptr(static_cast<float const*>(initial_state_ptr)), state_gmem_layout);
-            auto m_final_fp32 = make_tensor(
-                make_gmem_ptr(static_cast<float*>(final_state_ptr)), state_gmem_layout);
-            auto tma_load = make_tma_copy(SM90_TMA_LOAD{}, m_initial_fp32, TMAFP32StateSmemLayout{});
-            auto tma_store = make_tma_copy(SM90_TMA_STORE{}, m_final_fp32, TMAFP32StateSmemLayout{});
-            return cute::make_tuple(tma_load, tma_store);
-        } else {
-            // BF16 state TMA descriptors (or dummy for no-state)
-            auto state_ptr_load = HasStateIn
-                ? static_cast<BF16 const*>(initial_state_ptr)
-                : reinterpret_cast<BF16 const*>(out_ptr);  // dummy, never used
-            auto state_ptr_store = HasStateOut
-                ? static_cast<BF16*>(final_state_ptr)
-                : reinterpret_cast<BF16*>(out_ptr);  // dummy, never used
-            auto m_init = make_tensor(make_gmem_ptr(state_ptr_load), state_gmem_layout);
-            auto m_final = make_tensor(make_gmem_ptr(state_ptr_store), state_gmem_layout);
-            auto tma_load = make_tma_copy(SM90_TMA_LOAD{}, m_init, TMAStateSmemLayout{});
-            auto tma_store = make_tma_copy(SM90_TMA_STORE{}, m_final, TMAStateSmemLayout{});
-            return cute::make_tuple(tma_load, tma_store);
-        }
-    };
-    auto [tma_load_initial_state, tma_store_final_state] = make_state_tma();
-
     // ===== Launch Kernel 1 (prepare) =====
 #if BLOCK_LEVEL_K1 >= 0
     {
@@ -182,8 +136,56 @@ void launch_fwd(
 
     // ===== Launch Kernel 2 (recurrence) =====
 #if BLOCK_LEVEL_K2 >= 0
-    {
-        constexpr int kK2Threads = 32 * 2 + 128;
+    auto launch_k2 = [&]<int kValueSplit>() {
+        static_assert(kValueSplit == 1 || kValueSplit == 2 || kValueSplit == 4 ||
+                      kValueSplit == 8);
+        constexpr int kValueCols = D / kValueSplit;
+        using K2L = K2Layouts<D, CHUNK, kValueCols>;
+        using TMAStateSmemLayout = typename K2L::TMAStateSmemLayout;
+        using TMAFP32StateSmemLayout = typename K2L::TMAFP32StateSmemLayout;
+        using K2TMAVOLayout = typename K2L::TMAVOLayout;
+
+        auto tma_load_v = make_tma_copy(SM90_TMA_LOAD{}, m_v, K2TMAVOLayout{});
+        auto tma_load_beta2 = make_tma_copy(SM90_TMA_LOAD{}, m_beta, TMABetaSmemLayout{});
+        auto tma_load_ws_kd = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kd, TMAVOLayout{});
+        auto tma_load_ws_qd = make_tma_copy(SM90_TMA_LOAD{}, m_ws_qd, TMAVOLayout{});
+        auto tma_load_ws_kr = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kr, TMAVOLayout{});
+        auto tma_load_ws_gt = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt, TMAGTotalSmemLayout{});
+        auto tma_load_ws_inv = make_tma_copy(SM90_TMA_LOAD{}, m_ws_inv, TMALMLayout{});
+        auto tma_load_ws_mqk = make_tma_copy(SM90_TMA_LOAD{}, m_ws_mqk, TMALMLayout{});
+        auto tma_store_out = make_tma_copy(SM90_TMA_STORE{}, m_out, K2TMAVOLayout{});
+
+        auto make_state_tma = [&]() {
+            if constexpr (StateFP32) {
+                auto m_initial_fp32 = make_tensor(
+                    make_gmem_ptr(static_cast<float const*>(initial_state_ptr)), state_gmem_layout);
+                auto m_final_fp32 = make_tensor(
+                    make_gmem_ptr(static_cast<float*>(final_state_ptr)), state_gmem_layout);
+                auto tma_load = make_tma_copy(
+                    SM90_TMA_LOAD{}, m_initial_fp32, TMAFP32StateSmemLayout{});
+                auto tma_store = make_tma_copy(
+                    SM90_TMA_STORE{}, m_final_fp32, TMAFP32StateSmemLayout{});
+                return cute::make_tuple(tma_load, tma_store);
+            } else {
+                auto state_ptr_load = HasStateIn
+                    ? static_cast<BF16 const*>(initial_state_ptr)
+                    : reinterpret_cast<BF16 const*>(out_ptr);
+                auto state_ptr_store = HasStateOut
+                    ? static_cast<BF16*>(final_state_ptr)
+                    : reinterpret_cast<BF16*>(out_ptr);
+                auto m_init = make_tensor(make_gmem_ptr(state_ptr_load), state_gmem_layout);
+                auto m_final = make_tensor(make_gmem_ptr(state_ptr_store), state_gmem_layout);
+                auto tma_load = make_tma_copy(
+                    SM90_TMA_LOAD{}, m_init, TMAStateSmemLayout{});
+                auto tma_store = make_tma_copy(
+                    SM90_TMA_STORE{}, m_final, TMAStateSmemLayout{});
+                return cute::make_tuple(tma_load, tma_store);
+            }
+        };
+        auto [tma_load_initial_state, tma_store_final_state] = make_state_tma();
+
+        constexpr int kK2ComputeWarps = (kValueCols + 31) / 32;
+        constexpr int kK2Threads = 32 * (2 + kK2ComputeWarps);
         using SharedStorageK2T = SharedStorageK2<K2L, kInputStages, kOutputStages>;
         int smem_size_k2 = sizeof(SharedStorageK2T);
 
@@ -194,13 +196,13 @@ void launch_fwd(
             decltype(tma_load_initial_state),
             decltype(tma_store_final_state),
             decltype(tma_store_out),
-            CHUNK, D, kInputStages, kOutputStages, kK2Threads,
+            CHUNK, D, kInputStages, kOutputStages, kK2Threads, kValueCols,
             HasStateIn, HasStateOut, StateFP32, IsVarlen
         >;
 
         cudaFuncSetAttribute(kernel2, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_k2);
 
-        dim3 grid_k2(N, H);
+        dim3 grid_k2(N, H, kValueSplit);
         dim3 block_k2(kK2Threads);
 
         kernel2<<<grid_k2, block_k2, smem_size_k2, stream>>>(
@@ -212,6 +214,26 @@ void launch_fwd(
             tma_store_out,
             out_ptr, T_total, H, N, cu_seqlens_ptr, total_tiles
         );
+    };
+
+    if constexpr (K2_VALUE_SPLIT == 0) {
+        // B300 (148 SM) rule derived from CTA-wave boundary scans. Keep split=4
+        // out of the production set: it was dominated by 1, 2, or 8 throughout.
+        int independent_chains = N * H;
+        // B300 dense edge scan: split=8 wins through 37 chains and loses at 38.
+        if (independent_chains <= 37) {
+            launch_k2.template operator()<8>();
+        } else if (independent_chains <= 72) {
+            launch_k2.template operator()<2>();
+        } else if (independent_chains <= 148) {
+            launch_k2.template operator()<1>();
+        } else if (independent_chains <= 192) {
+            launch_k2.template operator()<2>();
+        } else {
+            launch_k2.template operator()<1>();
+        }
+    } else {
+        launch_k2.template operator()<K2_VALUE_SPLIT>();
     }
 #endif
 }

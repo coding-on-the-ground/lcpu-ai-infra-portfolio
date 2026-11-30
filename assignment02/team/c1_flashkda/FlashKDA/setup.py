@@ -16,6 +16,13 @@ def get_nvcc_thread_args():
     return ["--threads", nvcc_threads]
 
 
+def get_k2_split_flag():
+    split = int(os.getenv("K2_VALUE_SPLIT", "0"))
+    if split not in (0, 1, 2, 4, 8):
+        raise ValueError("K2_VALUE_SPLIT must be one of 0(auto), 1, 2, 4, 8")
+    return f"-DK2_VALUE_SPLIT={split}"
+
+
 SUPPORTED_CUDA_ARCHS = ["90a", "100a", "103a", "120a"]
 
 
@@ -78,6 +85,7 @@ ext_modules = [
                 '--use_fast_math',
                 '--ptxas-options=-v,--register-usage-level=10,--warn-on-spills',
                 '-lineinfo',
+                get_k2_split_flag(),
                 *get_nvcc_thread_args(),
                 *get_arch_flags(),
             ],

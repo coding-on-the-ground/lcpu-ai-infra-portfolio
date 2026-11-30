@@ -1,0 +1,6 @@
+# These files are byte-identical experiment snapshots. Preserve their hashes.
+assignment02/cuda/m4_gemm/03_pipeline.cu -whitespace
+assignment02/cuda/m5_lowprec/e2m1_encode.h -whitespace
+assignment02/cuda/m5_lowprec/nvfp4_quant_kernel.h -whitespace
+assignment02/portfolio/flashkda_value_split/flashkda_changes.patch -whitespace
+assignment02/portfolio/flashkda_value_split/modified_sources/** -whitespace

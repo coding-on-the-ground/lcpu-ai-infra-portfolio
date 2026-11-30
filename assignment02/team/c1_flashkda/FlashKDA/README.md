@@ -2,6 +2,11 @@
 
 FlashKDA: Flash Kimi Delta Attention — high-performance KDA kernels built on CUTLASS
 
+> Training-camp modification: this tree contains the B300 value-column split
+> implementation. The patch, experiment protocol, public CSV files, and validity
+> audit are in the
+> [portfolio snapshot](../../../portfolio/flashkda_value_split/README.md).
+
 ## News
 
 - **2026-04-22** — Deep-Dive Blog: the design decisions behind FlashKDA v1, read it [here](docs/20260420-flashkda-v1-deep-dive.md).

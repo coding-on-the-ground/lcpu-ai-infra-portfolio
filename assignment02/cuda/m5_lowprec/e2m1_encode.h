@@ -1,6 +1,7 @@
 // 问题 5.3(a):实现 e2m1 的 round-to-nearest-even 编码。
 //
-// e2m1 的幅值格点是 0, 0.5, 1, 1.5, 2, 3, 4, 6(编码 0-7),bit 3 是
+// e2m1 的幅值格点是 0, 0.5, 1, 1.5, 2, 3,   4, 6(编码 0-7),bit 3 是
+//                000 001 010 011 100 101 110 111
 // 符号位。要求与硬件 cvt 指令(cvt.rn.satfinite.e2m1x2.f32)的语义
 // 一致:round to nearest,恰好落在两个格点中点时取尾数为偶的那个,
 // 大于 6 饱和到 6(satfinite)。输入保证是有限值。
@@ -16,6 +17,24 @@
 
 __host__ __device__ inline uint8_t e2m1_encode(float v) {
     // TODO: 实现。返回 4 bit 编码(bit3 符号,bit0-2 幅值格点下标)。
-    (void)v;
-    return 0;
+    uint8_t res = 0;
+    float v_abs =v;
+    float ruler[8] = {0, 0.5, 1, 1.5, 2, 3,   4, 6 };
+    bool neg = signbit(v) != 0;
+    if (neg) {
+        res |= (1u<<3);
+        v_abs = -v;
+    }
+    
+    for (int i = 0; i < 7 ; ++i){
+        if((v_abs>=ruler[i])&&(v_abs<ruler[i+1])){
+            if(v_abs>((ruler[i]+ruler[i+1])/2)) res |= (i+1);
+            else if(v_abs<((ruler[i]+ruler[i+1])/2)) res |= i;
+            else if (v_abs==((ruler[i]+ruler[i+1])/2)) 
+                if((i%2) == 0) res |= i;
+                else res |= (i+1);
+        }
+    }
+    if (v_abs >= 6) res |= 7u;
+    return res;
 }

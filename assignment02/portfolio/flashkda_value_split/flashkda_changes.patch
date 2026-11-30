@@ -1,0 +1,659 @@
+diff --git a/assignment02/team/c1_flashkda/FlashKDA/csrc/fwd.h b/assignment02/team/c1_flashkda/FlashKDA/csrc/fwd.h
+index deb82b6..f54bd37 100644
+--- a/assignment02/team/c1_flashkda/FlashKDA/csrc/fwd.h
++++ b/assignment02/team/c1_flashkda/FlashKDA/csrc/fwd.h
+@@ -3,7 +3,7 @@
+ 
+ #include <cutlass/bfloat16.h>
+ 
+-template <int D, bool HasStateIn = true, bool HasStateOut = true, bool StateFP32 = false, bool IsVarlen = true>
++template <int D, bool HasStateIn, bool HasStateOut, bool StateFP32, bool IsVarlen>
+ void launch_fwd(
+     cutlass::bfloat16_t const* q_ptr,
+     cutlass::bfloat16_t const* k_ptr,
+diff --git a/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_kernel2.cuh b/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_kernel2.cuh
+index 26f73fe..7376170 100644
+--- a/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_kernel2.cuh
++++ b/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_kernel2.cuh
+@@ -6,8 +6,9 @@
+ 
+ #include "utils.cuh"
+ 
+-template <int D, int CHUNK = 16>
++template <int D, int CHUNK = 16, int ValueCols = D>
+ struct K2Layouts {
++    static_assert(D % ValueCols == 0 && ValueCols % 16 == 0);
+     using MMALayout = decltype(tile_to_shape(
+         GMMA::Layout_K_INTER_Atom<cute::bfloat16_t>{},
+         make_shape(Int<CHUNK>{}, Int<D>{}),
+@@ -18,17 +19,25 @@ struct K2Layouts {
+         make_shape(Int<D>{}, Int<CHUNK>{}),
+         LayoutRight{}
+     ));
+-    using VOLayout = MMALayout;
+-    using TransposedVOLayout = TransposedMMALayout;
++    using VOLayout = decltype(tile_to_shape(
++        GMMA::Layout_K_INTER_Atom<cute::bfloat16_t>{},
++        make_shape(Int<CHUNK>{}, Int<ValueCols>{}),
++        LayoutLeft{}
++    ));
++    using TransposedVOLayout = decltype(tile_to_shape(
++        GMMA::Layout_MN_INTER_Atom<cute::bfloat16_t>{},
++        make_shape(Int<ValueCols>{}, Int<CHUNK>{}),
++        LayoutRight{}
++    ));
+     using BetaSmemLayout = Layout<Shape<Int<32>>, Stride<Int<1>>>;
+     using StateSmemLayout = decltype(tile_to_shape(
+         GMMA::Layout_K_INTER_Atom<cute::bfloat16_t>{},
+-        make_shape(Int<D>{}, Int<D>{}),
++        make_shape(Int<ValueCols>{}, Int<D>{}),
+         LayoutLeft{}
+     ));
+     using TransposedStateSmemLayout = decltype(tile_to_shape(
+         GMMA::Layout_MN_INTER_Atom<cute::bfloat16_t>{},
+-        make_shape(Int<D>{}, Int<D>{}),
++        make_shape(Int<D>{}, Int<ValueCols>{}),
+         LayoutRight{}
+     ));
+     using GTotalLayout = Layout<Shape<Int<D>>, Stride<Int<1>>>;
+@@ -59,7 +68,7 @@ struct K2Layouts {
+     // FP32 state layout (K_SW32 atom, same 8x8 atom structure as K_INTER bf16)
+     using FP32StateSmemLayout = decltype(tile_to_shape(
+         GMMA::Layout_K_SW32_Atom<float>{},
+-        make_shape(Int<D>{}, Int<D>{}),
++        make_shape(Int<ValueCols>{}, Int<D>{}),
+         LayoutLeft{}
+     ));
+     using TMAFP32StateSmemLayout = decltype(composition(
+@@ -125,6 +134,7 @@ template <
+     int InputStages,
+     int OutputStages,
+     int NumThreads,
++    int ValueCols,
+     bool HasStateIn = true,
+     bool HasStateOut = true,
+     bool StateFP32 = false,
+@@ -151,7 +161,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+ ) {
+     using BF16 = cutlass::bfloat16_t;
+     using FP16 = cutlass::half_t;
+-    using Layouts = K2Layouts<D, CHUNK>;
++    using Layouts = K2Layouts<D, CHUNK, ValueCols>;
+     using MMALayout = typename Layouts::MMALayout;
+     using TransposedMMALayout = typename Layouts::TransposedMMALayout;
+     using VOLayout = typename Layouts::VOLayout;
+@@ -167,7 +177,10 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+     using TMALMLayout = typename Layouts::TMALMLayout;
+     using TMAGTotalSmemLayout = typename Layouts::TMAGTotalSmemLayout;
+     constexpr int kWarpSize = 32;
+-    constexpr int kComputeThreads = 128;
++    constexpr int kComputeWarps = (ValueCols + 31) / 32;
++    constexpr int kComputeThreads = kComputeWarps * kWarpSize;
++    constexpr int kBlocksPerWarp = ValueCols / (kComputeWarps * 16);
++    static_assert(kBlocksPerWarp == 1 || kBlocksPerWarp == 2);
+ 
+     // Transaction bytes: v + beta + k_decayed + q_decayed + k_restored + g_total + INV + Mqk
+     constexpr uint32_t kTmaTransactionBytes =
+@@ -215,6 +228,8 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+     // --- per-block sequence info
+     int seq_idx  = blockIdx.x;
+     int head_idx = blockIdx.y;
++    int value_split_idx = blockIdx.z;
++    int value_col_begin = value_split_idx * ValueCols;
+     int64_t bos, eos;
+     int tile_base;
+ 
+@@ -249,9 +264,9 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             shared_storage.state_acc_tma_barrier.arrive_and_expect_tx(kStateTransactionBytes);
+ 
+             Tensor g_init = tma_load_initial_state.get_tma_tensor(make_shape(N * H, D, D));
+-            auto init_off = g_init.layout()(seq_idx * H + head_idx, 0, 0);
++            auto init_off = g_init.layout()(seq_idx * H + head_idx, value_col_begin, 0);
+             Tensor g_init_tile = make_tensor(g_init.data() + init_off,
+-                make_layout(make_shape(Int<1>{}, Int<D>{}, Int<D>{}), stride(g_init.layout())));
++                make_layout(make_shape(Int<1>{}, Int<ValueCols>{}, Int<D>{}), stride(g_init.layout())));
+             Tensor s_state = make_tensor(make_smem_ptr(shared_storage.state_acc.begin()), TMAStateSmemLayout{});
+ 
+             auto cta_tma_load_state = tma_load_initial_state.get_slice(Int<0>{});
+@@ -278,9 +293,9 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             shared_storage.state_acc_tma_barrier.arrive_and_expect_tx(kFP32StateTransactionBytes);
+ 
+             Tensor g_init = tma_load_initial_state.get_tma_tensor(make_shape(N * H, D, D));
+-            auto init_off = g_init.layout()(seq_idx * H + head_idx, 0, 0);
++            auto init_off = g_init.layout()(seq_idx * H + head_idx, value_col_begin, 0);
+             Tensor g_init_tile = make_tensor(g_init.data() + init_off,
+-                make_layout(make_shape(Int<1>{}, Int<D>{}, Int<D>{}), stride(g_init.layout())));
++                make_layout(make_shape(Int<1>{}, Int<ValueCols>{}, Int<D>{}), stride(g_init.layout())));
+             Tensor s_fp32 = make_tensor(
+                 make_smem_ptr(reinterpret_cast<float*>(shared_storage.state_fp32_buf)),
+                 TMAFP32StateSmemLayout{});
+@@ -297,7 +312,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+         cutlass::arch::fence_view_async_shared();
+ 
+         // All threads: convert fp32 -> bf16 with layout transformation
+-        smem_cvt_fp32_to_bf16<FP32StateSmemLayout, StateSmemLayout, D, NumThreads>(
++        smem_cvt_fp32_to_bf16<FP32StateSmemLayout, StateSmemLayout, ValueCols, D, NumThreads>(
+             reinterpret_cast<float*>(shared_storage.state_fp32_buf),
+             shared_storage.state_acc.begin(),
+             threadIdx.x);
+@@ -351,9 +366,9 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             int ws_idx = head_idx * total_tiles + tile_base + t;
+ 
+             // TMA load v
+-            auto v_off = g_v.layout()(head_idx, int(bos) + t * CHUNK, 0);
++            auto v_off = g_v.layout()(head_idx, int(bos) + t * CHUNK, value_col_begin);
+             Tensor g_v_tile = make_tensor(g_v.data() + v_off,
+-                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{}), stride(g_v.layout())));
++                make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<ValueCols>{}), stride(g_v.layout())));
+             Tensor s_v_tile = make_tensor(make_smem_ptr(shared_storage.input[stage].v.begin()), TMAVOLayout{});
+             cute::copy(tma_load_v.with(*tma_barrier),
+                 cta_tma_load_v.partition_S(g_v_tile), cta_tma_load_v.partition_D(s_v_tile));
+@@ -524,11 +539,11 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             using AFragT = decltype(thr_mma.partition_fragment_A(A_ref));
+             using BFragT_u = decltype(thr_mma.partition_fragment_B(B_ref));
+ 
+-            AccFragT u_acc[2], out_acc[2];
++            AccFragT u_acc[kBlocksPerWarp], out_acc[kBlocksPerWarp];
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i) { u_acc[i] = thr_mma.make_fragment_C(tCrC_ref); clear(u_acc[i]); }
++            for (int i = 0; i < kBlocksPerWarp; ++i) { u_acc[i] = thr_mma.make_fragment_C(tCrC_ref); clear(u_acc[i]); }
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i) { out_acc[i] = thr_mma.make_fragment_C(tCrC_ref); clear(out_acc[i]); }
++            for (int i = 0; i < kBlocksPerWarp; ++i) { out_acc[i] = thr_mma.make_fragment_C(tCrC_ref); clear(out_acc[i]); }
+ 
+             // ======== Phase 1: Dual GEMM k@s and q@s (k-loop, 2 blocks per warp) ========
+             constexpr int K_BLOCKS = decltype(cute::size<1>(k_decayed))::value / 16;
+@@ -538,7 +553,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(
+                 local_tile(q_decayed, make_shape(Int<16>{}, Int<16>{}), make_coord(0, 0))), tCrAi_q_view);
+             copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(
+-                local_tile(s_acc, make_shape(Int<16>{}, Int<16>{}), make_coord(warp_id * 2, 0))), tCrBi_view);
++                local_tile(s_acc, make_shape(Int<16>{}, Int<16>{}), make_coord(warp_id * kBlocksPerWarp, 0))), tCrBi_view);
+ 
+             #pragma unroll
+             for (int k = 0; k < K_BLOCKS; ++k) {
+@@ -546,13 +561,17 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                 cute::transform(tCrAi_q, tCrA_q, cute::identity{});
+                 cute::transform(tCrBi, tCrB, cute::identity{});
+ 
+-                copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(
+-                    local_tile(s_acc, make_shape(Int<16>{}, Int<16>{}), make_coord(warp_id * 2 + 1, k))), tCrBi_view);
++                if constexpr (kBlocksPerWarp == 2) {
++                    copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(
++                        local_tile(s_acc, make_shape(Int<16>{}, Int<16>{}), make_coord(warp_id * kBlocksPerWarp + 1, k))), tCrBi_view);
++                }
+ 
+                 gemm(thr_mma, tCrA_k(_,_,Int<0>{}), tCrB(_,_,Int<0>{}), u_acc[0]);
+                 gemm(thr_mma, tCrA_q(_,_,Int<0>{}), tCrB(_,_,Int<0>{}), out_acc[0]);
+ 
+-                cute::transform(tCrBi, tCrB, cute::identity{});
++                if constexpr (kBlocksPerWarp == 2) {
++                    cute::transform(tCrBi, tCrB, cute::identity{});
++                }
+ 
+                 if (k + 1 < K_BLOCKS) {
+                     copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(
+@@ -560,23 +579,25 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                     copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(
+                         local_tile(q_decayed, make_shape(Int<16>{}, Int<16>{}), make_coord(0, k + 1))), tCrAi_q_view);
+                     copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(
+-                        local_tile(s_acc, make_shape(Int<16>{}, Int<16>{}), make_coord(warp_id * 2, k + 1))), tCrBi_view);
++                        local_tile(s_acc, make_shape(Int<16>{}, Int<16>{}), make_coord(warp_id * kBlocksPerWarp, k + 1))), tCrBi_view);
+                 }
+ 
+-                gemm(thr_mma, tCrA_k(_,_,Int<0>{}), tCrB(_,_,Int<0>{}), u_acc[1]);
+-                gemm(thr_mma, tCrA_q(_,_,Int<0>{}), tCrB(_,_,Int<0>{}), out_acc[1]);
++                if constexpr (kBlocksPerWarp == 2) {
++                    gemm(thr_mma, tCrA_k(_,_,Int<0>{}), tCrB(_,_,Int<0>{}), u_acc[1]);
++                    gemm(thr_mma, tCrA_q(_,_,Int<0>{}), tCrB(_,_,Int<0>{}), out_acc[1]);
++                }
+             }
+ 
+             // ======== Phase 2: Cast out (keep in regs), load v/INV/beta ========
+-            SFragT out_bf16[2];
++            SFragT out_bf16[kBlocksPerWarp];
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i)
++            for (int i = 0; i < kBlocksPerWarp; ++i)
+                 cute::transform(out_acc[i], out_bf16[i], [] __device__ (float x) { return BF16(x); });
+ 
+-            SFragT v_bf16[2];
++            SFragT v_bf16[kBlocksPerWarp];
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i) {
+-                Tensor v_block = local_tile(v_tile, make_shape(Int<16>{}, Int<16>{}), make_coord(0, warp_id * 2 + i));
++            for (int i = 0; i < kBlocksPerWarp; ++i) {
++                Tensor v_block = local_tile(v_tile, make_shape(Int<16>{}, Int<16>{}), make_coord(0, warp_id * kBlocksPerWarp + i));
+                 copy(smem_tiled_load_C, smem_thr_load_C.partition_S(v_block), smem_thr_load_C.retile_D(v_bf16[i]));
+             }
+ 
+@@ -587,11 +608,11 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             BF16 beta1 = BF16(sigmoid_tanh_approx_f32(float(beta_tile(beta_smem_offset + group_id + 8))));
+ 
+             // ======== Phase 3: u = (v - u) * beta; u = INV @ u (per block) ========
+-            SFragT u_bf16[2];
++            SFragT u_bf16[kBlocksPerWarp];
+             uint32_t u_b_regs[4];
+ 
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i) {
++            for (int i = 0; i < kBlocksPerWarp; ++i) {
+                 cute::transform(u_acc[i], u_bf16[i], [] __device__ (float x) { return BF16(x); });
+ 
+                 #pragma unroll
+@@ -626,10 +647,10 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(Mqk), tCrAi_k_view);
+             cute::transform(tCrAi_k, tCrA_k, cute::identity{});
+ 
+-            BFragT_u tCrB_u_arr[2];
++            BFragT_u tCrB_u_arr[kBlocksPerWarp];
+ 
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i) {
++            for (int i = 0; i < kBlocksPerWarp; ++i) {
+                 uint32_t* u_c = reinterpret_cast<uint32_t*>(&u_bf16[i](0));
+                 SM75_U32x1_MOVM_T::copy(u_c[0], u_b_regs[0]);
+                 SM75_U32x1_MOVM_T::copy(u_c[1], u_b_regs[1]);
+@@ -651,8 +672,8 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+ 
+             // ======== Phase 5: Store final out ========
+             #pragma unroll
+-            for (int i = 0; i < 2; ++i) {
+-                Tensor out_block = local_tile(out_tile, make_shape(Int<16>{}, Int<16>{}), make_coord(0, warp_id * 2 + i));
++            for (int i = 0; i < kBlocksPerWarp; ++i) {
++                Tensor out_block = local_tile(out_tile, make_shape(Int<16>{}, Int<16>{}), make_coord(0, warp_id * kBlocksPerWarp + i));
+                 copy(smem_tiled_store_C, smem_thr_store_C.retile_S(out_bf16[i]), smem_thr_store_C.partition_D(out_block));
+             }
+ 
+@@ -666,7 +687,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+             auto tCrAi_kr_view = smem_thr_copy_A_T.retile_D(tCrAi_kr);
+ 
+             AFragT ring_A_kr[PREFETCH];
+-            SFragT ring_S_acc[2][PREFETCH];
++            SFragT ring_S_acc[kBlocksPerWarp][PREFETCH];
+             float ring_g0[PREFETCH], ring_g1[PREFETCH];
+ 
+             #pragma unroll
+@@ -676,8 +697,8 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                 cute::transform(tCrAi_kr, ring_A_kr[i], cute::identity{});
+ 
+                 #pragma unroll
+-                for (int bi = 0; bi < 2; ++bi) {
+-                    Tensor s_block = local_tile(s_acc_T, make_shape(Int<16>{}, Int<16>{}), make_coord(i, warp_id * 2 + bi));
++                for (int bi = 0; bi < kBlocksPerWarp; ++bi) {
++                    Tensor s_block = local_tile(s_acc_T, make_shape(Int<16>{}, Int<16>{}), make_coord(i, warp_id * kBlocksPerWarp + bi));
+                     copy(smem_tiled_load_C_T, smem_thr_load_C_T.partition_S(s_block), smem_thr_load_C_T.retile_D(ring_S_acc[bi][i]));
+                 }
+ 
+@@ -693,7 +714,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                 float g1 = ring_g1[slot];
+ 
+                 #pragma unroll
+-                for (int bi = 0; bi < 2; ++bi) {
++                for (int bi = 0; bi < kBlocksPerWarp; ++bi) {
+                     clear(u_acc[bi]);
+                     gemm(thr_mma, ring_A_kr[slot](_,_,Int<0>{}), tCrB_u_arr[bi](_,_,Int<0>{}), u_acc[bi]);
+                 }
+@@ -708,7 +729,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                 }
+ 
+                 #pragma unroll
+-                for (int bi = 0; bi < 2; ++bi) {
++                for (int bi = 0; bi < kBlocksPerWarp; ++bi) {
+                     #pragma unroll
+                     for (int a = 0; a < 2; ++a) {
+                         #pragma unroll
+@@ -720,11 +741,11 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                         }
+                     }
+ 
+-                    Tensor s_block = local_tile(s_acc_T, make_shape(Int<16>{}, Int<16>{}), make_coord(m, warp_id * 2 + bi));
++                    Tensor s_block = local_tile(s_acc_T, make_shape(Int<16>{}, Int<16>{}), make_coord(m, warp_id * kBlocksPerWarp + bi));
+                     copy(smem_tiled_store_C_T, smem_thr_store_C_T.retile_S(ring_S_acc[bi][slot]), smem_thr_store_C_T.partition_D(s_block));
+ 
+                     if (m + PREFETCH < S_M_BLOCKS) {
+-                        Tensor s_next = local_tile(s_acc_T, make_shape(Int<16>{}, Int<16>{}), make_coord(m + PREFETCH, warp_id * 2 + bi));
++                        Tensor s_next = local_tile(s_acc_T, make_shape(Int<16>{}, Int<16>{}), make_coord(m + PREFETCH, warp_id * kBlocksPerWarp + bi));
+                         copy(smem_tiled_load_C_T, smem_thr_load_C_T.partition_S(s_next), smem_thr_load_C_T.retile_D(ring_S_acc[bi][slot]));
+                     }
+                 }
+@@ -759,16 +780,17 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+                 // Only one thread (lane_predicate) runs here, so loop over all D
+                 Tensor s_out = make_tensor(make_smem_ptr(out_stage_ptr), VOLayout{});
+                 for (int row = 0; row < actual_len; ++row) {
+-                    int64_t global_base = (bos + t * CHUNK + row) * H * D + head_idx * D;
+-                    for (int col = 0; col < D; ++col) {
++                    int64_t global_base = (bos + t * CHUNK + row) * H * D +
++                                          head_idx * D + value_col_begin;
++                    for (int col = 0; col < ValueCols; ++col) {
+                         out_raw_ptr[global_base + col] = s_out(row, col);
+                     }
+                 }
+             } else {
+                 // TMA store for full tiles
+-                auto out_off = g_out.layout()(head_idx, int(bos) + t * CHUNK, 0);
++                auto out_off = g_out.layout()(head_idx, int(bos) + t * CHUNK, value_col_begin);
+                 Tensor g_out_tile = make_tensor(g_out.data() + out_off,
+-                    make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{}), stride(g_out.layout())));
++                    make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<ValueCols>{}), stride(g_out.layout())));
+                 Tensor s_out_tile = make_tensor(make_smem_ptr(out_stage_ptr), TMAVOLayout{});
+                 cute::copy(
+                     tma_store_out,
+@@ -786,9 +808,9 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+         if constexpr (HasStateOut && !StateFP32) {
+             // BF16 state: TMA store directly from state_acc
+             Tensor g_final = tma_store_final_state.get_tma_tensor(make_shape(N * H, D, D));
+-            auto state_off = g_final.layout()(seq_idx * H + head_idx, 0, 0);
++            auto state_off = g_final.layout()(seq_idx * H + head_idx, value_col_begin, 0);
+             Tensor g_final_tile = make_tensor(g_final.data() + state_off,
+-                make_layout(make_shape(Int<1>{}, Int<D>{}, Int<D>{}), stride(g_final.layout())));
++                make_layout(make_shape(Int<1>{}, Int<ValueCols>{}, Int<D>{}), stride(g_final.layout())));
+             Tensor s_state = make_tensor(make_smem_ptr(shared_storage.state_acc.begin()), TMAStateSmemLayout{});
+ 
+             auto cta_tma_store_state = tma_store_final_state.get_slice(Int<0>{});
+@@ -808,7 +830,7 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+ 
+         __syncthreads();  // all warps sync — pipeline smem now free
+ 
+-        smem_cvt_bf16_to_fp32<StateSmemLayout, FP32StateSmemLayout, D, NumThreads>(
++        smem_cvt_bf16_to_fp32<StateSmemLayout, FP32StateSmemLayout, ValueCols, D, NumThreads>(
+             shared_storage.state_acc.begin(),
+             reinterpret_cast<float*>(shared_storage.state_fp32_buf),
+             threadIdx.x);
+@@ -817,9 +839,9 @@ __global__ void __launch_bounds__(NumThreads) _flash_kda_fwd_recurrence(
+ 
+         if (warp_role == WarpRole::STORE && lane_predicate) {
+             Tensor g_final = tma_store_final_state.get_tma_tensor(make_shape(N * H, D, D));
+-            auto state_off = g_final.layout()(seq_idx * H + head_idx, 0, 0);
++            auto state_off = g_final.layout()(seq_idx * H + head_idx, value_col_begin, 0);
+             Tensor g_final_tile = make_tensor(g_final.data() + state_off,
+-                make_layout(make_shape(Int<1>{}, Int<D>{}, Int<D>{}), stride(g_final.layout())));
++                make_layout(make_shape(Int<1>{}, Int<ValueCols>{}, Int<D>{}), stride(g_final.layout())));
+             Tensor s_fp32 = make_tensor(
+                 make_smem_ptr(reinterpret_cast<float*>(shared_storage.state_fp32_buf)),
+                 TMAFP32StateSmemLayout{});
+diff --git a/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_launch.cu b/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_launch.cu
+index 91a67a7..901f290 100644
+--- a/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_launch.cu
++++ b/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/fwd_launch.cu
+@@ -31,7 +31,6 @@ void launch_fwd(
+     constexpr int CHUNK = 16;
+ 
+     using K1L = K1Layouts<D, CHUNK>;
+-    using K2L = K2Layouts<D, CHUNK>;
+     using WS = WorkspaceSizes<CHUNK, D>;
+ 
+     // TMA layouts for Kernel 1
+@@ -42,10 +41,6 @@ void launch_fwd(
+     using TMALMLayout = typename K1L::TMALMLayout;
+     using TMAGTotalSmemLayout = typename K1L::TMAGTotalSmemLayout;
+ 
+-    // TMA layouts for Kernel 2
+-    using TMAStateSmemLayout = typename K2L::TMAStateSmemLayout;
+-    using TMAFP32StateSmemLayout = typename K2L::TMAFP32StateSmemLayout;
+-
+     // --- gmem layouts for original tensors
+     auto gmem_layout = make_layout(make_shape(H, T_total, D), make_stride(D, D * H, 1));
+     // 1D beta layout: [H*T] contiguous
+@@ -102,47 +97,6 @@ void launch_fwd(
+     auto tma_store_ws_inv = make_tma_copy(SM90_TMA_STORE{}, m_ws_inv, TMALMLayout{});
+     auto tma_store_ws_mqk = make_tma_copy(SM90_TMA_STORE{}, m_ws_mqk, TMALMLayout{});
+ 
+-    // --- TMA descriptors for Kernel 2 (loads: v,beta,workspace; load/store: state,out)
+-    auto tma_load_v     = make_tma_copy(SM90_TMA_LOAD{}, m_v, TMAVOLayout{});
+-    auto tma_load_beta2 = make_tma_copy(SM90_TMA_LOAD{}, m_beta, TMABetaSmemLayout{});
+-
+-    auto tma_load_ws_kd  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kd, TMAVOLayout{});
+-    auto tma_load_ws_qd  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_qd, TMAVOLayout{});
+-    auto tma_load_ws_kr  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kr, TMAVOLayout{});
+-    auto tma_load_ws_gt  = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt, TMAGTotalSmemLayout{});
+-    auto tma_load_ws_inv = make_tma_copy(SM90_TMA_LOAD{}, m_ws_inv, TMALMLayout{});
+-    auto tma_load_ws_mqk = make_tma_copy(SM90_TMA_LOAD{}, m_ws_mqk, TMALMLayout{});
+-
+-    auto tma_store_out = make_tma_copy(SM90_TMA_STORE{}, m_out, TMAVOLayout{});
+-
+-    // --- State TMA descriptors (conditional on HasStateIn/HasStateOut and StateFP32)
+-    auto make_state_tma = [&]() {
+-        if constexpr (StateFP32) {
+-            // FP32 state TMA descriptors
+-            auto m_initial_fp32 = make_tensor(
+-                make_gmem_ptr(static_cast<float const*>(initial_state_ptr)), state_gmem_layout);
+-            auto m_final_fp32 = make_tensor(
+-                make_gmem_ptr(static_cast<float*>(final_state_ptr)), state_gmem_layout);
+-            auto tma_load = make_tma_copy(SM90_TMA_LOAD{}, m_initial_fp32, TMAFP32StateSmemLayout{});
+-            auto tma_store = make_tma_copy(SM90_TMA_STORE{}, m_final_fp32, TMAFP32StateSmemLayout{});
+-            return cute::make_tuple(tma_load, tma_store);
+-        } else {
+-            // BF16 state TMA descriptors (or dummy for no-state)
+-            auto state_ptr_load = HasStateIn
+-                ? static_cast<BF16 const*>(initial_state_ptr)
+-                : reinterpret_cast<BF16 const*>(out_ptr);  // dummy, never used
+-            auto state_ptr_store = HasStateOut
+-                ? static_cast<BF16*>(final_state_ptr)
+-                : reinterpret_cast<BF16*>(out_ptr);  // dummy, never used
+-            auto m_init = make_tensor(make_gmem_ptr(state_ptr_load), state_gmem_layout);
+-            auto m_final = make_tensor(make_gmem_ptr(state_ptr_store), state_gmem_layout);
+-            auto tma_load = make_tma_copy(SM90_TMA_LOAD{}, m_init, TMAStateSmemLayout{});
+-            auto tma_store = make_tma_copy(SM90_TMA_STORE{}, m_final, TMAStateSmemLayout{});
+-            return cute::make_tuple(tma_load, tma_store);
+-        }
+-    };
+-    auto [tma_load_initial_state, tma_store_final_state] = make_state_tma();
+-
+     // ===== Launch Kernel 1 (prepare) =====
+ #if BLOCK_LEVEL_K1 >= 0
+     {
+@@ -182,8 +136,56 @@ void launch_fwd(
+ 
+     // ===== Launch Kernel 2 (recurrence) =====
+ #if BLOCK_LEVEL_K2 >= 0
+-    {
+-        constexpr int kK2Threads = 32 * 2 + 128;
++    auto launch_k2 = [&]<int kValueSplit>() {
++        static_assert(kValueSplit == 1 || kValueSplit == 2 || kValueSplit == 4 ||
++                      kValueSplit == 8);
++        constexpr int kValueCols = D / kValueSplit;
++        using K2L = K2Layouts<D, CHUNK, kValueCols>;
++        using TMAStateSmemLayout = typename K2L::TMAStateSmemLayout;
++        using TMAFP32StateSmemLayout = typename K2L::TMAFP32StateSmemLayout;
++        using K2TMAVOLayout = typename K2L::TMAVOLayout;
++
++        auto tma_load_v = make_tma_copy(SM90_TMA_LOAD{}, m_v, K2TMAVOLayout{});
++        auto tma_load_beta2 = make_tma_copy(SM90_TMA_LOAD{}, m_beta, TMABetaSmemLayout{});
++        auto tma_load_ws_kd = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kd, TMAVOLayout{});
++        auto tma_load_ws_qd = make_tma_copy(SM90_TMA_LOAD{}, m_ws_qd, TMAVOLayout{});
++        auto tma_load_ws_kr = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kr, TMAVOLayout{});
++        auto tma_load_ws_gt = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt, TMAGTotalSmemLayout{});
++        auto tma_load_ws_inv = make_tma_copy(SM90_TMA_LOAD{}, m_ws_inv, TMALMLayout{});
++        auto tma_load_ws_mqk = make_tma_copy(SM90_TMA_LOAD{}, m_ws_mqk, TMALMLayout{});
++        auto tma_store_out = make_tma_copy(SM90_TMA_STORE{}, m_out, K2TMAVOLayout{});
++
++        auto make_state_tma = [&]() {
++            if constexpr (StateFP32) {
++                auto m_initial_fp32 = make_tensor(
++                    make_gmem_ptr(static_cast<float const*>(initial_state_ptr)), state_gmem_layout);
++                auto m_final_fp32 = make_tensor(
++                    make_gmem_ptr(static_cast<float*>(final_state_ptr)), state_gmem_layout);
++                auto tma_load = make_tma_copy(
++                    SM90_TMA_LOAD{}, m_initial_fp32, TMAFP32StateSmemLayout{});
++                auto tma_store = make_tma_copy(
++                    SM90_TMA_STORE{}, m_final_fp32, TMAFP32StateSmemLayout{});
++                return cute::make_tuple(tma_load, tma_store);
++            } else {
++                auto state_ptr_load = HasStateIn
++                    ? static_cast<BF16 const*>(initial_state_ptr)
++                    : reinterpret_cast<BF16 const*>(out_ptr);
++                auto state_ptr_store = HasStateOut
++                    ? static_cast<BF16*>(final_state_ptr)
++                    : reinterpret_cast<BF16*>(out_ptr);
++                auto m_init = make_tensor(make_gmem_ptr(state_ptr_load), state_gmem_layout);
++                auto m_final = make_tensor(make_gmem_ptr(state_ptr_store), state_gmem_layout);
++                auto tma_load = make_tma_copy(
++                    SM90_TMA_LOAD{}, m_init, TMAStateSmemLayout{});
++                auto tma_store = make_tma_copy(
++                    SM90_TMA_STORE{}, m_final, TMAStateSmemLayout{});
++                return cute::make_tuple(tma_load, tma_store);
++            }
++        };
++        auto [tma_load_initial_state, tma_store_final_state] = make_state_tma();
++
++        constexpr int kK2ComputeWarps = (kValueCols + 31) / 32;
++        constexpr int kK2Threads = 32 * (2 + kK2ComputeWarps);
+         using SharedStorageK2T = SharedStorageK2<K2L, kInputStages, kOutputStages>;
+         int smem_size_k2 = sizeof(SharedStorageK2T);
+ 
+@@ -194,13 +196,13 @@ void launch_fwd(
+             decltype(tma_load_initial_state),
+             decltype(tma_store_final_state),
+             decltype(tma_store_out),
+-            CHUNK, D, kInputStages, kOutputStages, kK2Threads,
++            CHUNK, D, kInputStages, kOutputStages, kK2Threads, kValueCols,
+             HasStateIn, HasStateOut, StateFP32, IsVarlen
+         >;
+ 
+         cudaFuncSetAttribute(kernel2, cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size_k2);
+ 
+-        dim3 grid_k2(N, H);
++        dim3 grid_k2(N, H, kValueSplit);
+         dim3 block_k2(kK2Threads);
+ 
+         kernel2<<<grid_k2, block_k2, smem_size_k2, stream>>>(
+@@ -212,6 +214,25 @@ void launch_fwd(
+             tma_store_out,
+             out_ptr, T_total, H, N, cu_seqlens_ptr, total_tiles
+         );
++    };
++
++    if constexpr (K2_VALUE_SPLIT == 0) {
++        // B300 (148 SM) rule derived from CTA-wave boundary scans. Keep split=4
++        // out of the production set: it was dominated by 1, 2, or 8 throughout.
++        int independent_chains = N * H;
++        if (independent_chains <= 37) {
++            launch_k2.template operator()<8>();
++        } else if (independent_chains <= 72) {
++            launch_k2.template operator()<2>();
++        } else if (independent_chains <= 148) {
++            launch_k2.template operator()<1>();
++        } else if (independent_chains <= 192) {
++            launch_k2.template operator()<2>();
++        } else {
++            launch_k2.template operator()<1>();
++        }
++    } else {
++        launch_k2.template operator()<K2_VALUE_SPLIT>();
+     }
+ #endif
+ }
+diff --git a/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/utils.cuh b/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/utils.cuh
+index 552f037..0855387 100644
+--- a/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/utils.cuh
++++ b/assignment02/team/c1_flashkda/FlashKDA/csrc/smxx/utils.cuh
+@@ -35,6 +35,14 @@
+ #define BLOCK_LEVEL_K2 1
+ #endif
+ 
++#ifndef K2_VALUE_SPLIT
++#define K2_VALUE_SPLIT 1
++#endif
++
++static_assert(K2_VALUE_SPLIT == 0 || K2_VALUE_SPLIT == 1 || K2_VALUE_SPLIT == 2 ||
++              K2_VALUE_SPLIT == 4 || K2_VALUE_SPLIT == 8,
++              "K2_VALUE_SPLIT must be one of 0(auto), 1, 2, 4, 8");
++
+ __device__ __forceinline__ float ex2_approx_ftz_f32(float x) {
+     float result;
+     asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(result) : "f"(x));
+@@ -318,7 +326,7 @@ CUTLASS_DEVICE void neumann_inv_fused_1warp(
+ //   - Each thread converts 2 elements
+ //   - Warp-level iteration over all atoms in the D x D state
+ 
+-template <class FP32Layout, class BF16Layout, int D, int NumThreads>
++template <class FP32Layout, class BF16Layout, int Rows, int Cols, int NumThreads>
+ __device__ void smem_cvt_fp32_to_bf16(
+     float* __restrict__ fp32_smem,
+     cutlass::bfloat16_t* __restrict__ bf16_smem,
+@@ -326,8 +334,9 @@ __device__ void smem_cvt_fp32_to_bf16(
+ ) {
+     using BF16 = cutlass::bfloat16_t;
+     constexpr int kBlock = 8;
+-    constexpr int kBlocksPerDim = D / kBlock;
+-    constexpr int kTotalBlocks = kBlocksPerDim * kBlocksPerDim;
++    constexpr int kBlockRows = Rows / kBlock;
++    constexpr int kBlockCols = Cols / kBlock;
++    constexpr int kTotalBlocks = kBlockRows * kBlockCols;
+     constexpr int kWarpSize = 32;
+ 
+     auto fp32_view = make_tensor(make_smem_ptr(fp32_smem), FP32Layout{});
+@@ -338,8 +347,8 @@ __device__ void smem_cvt_fp32_to_bf16(
+     int num_warps = NumThreads / kWarpSize;
+ 
+     for (int blk = warp_id; blk < kTotalBlocks; blk += num_warps) {
+-        int br = (blk / kBlocksPerDim) * kBlock;
+-        int bc = (blk % kBlocksPerDim) * kBlock;
++        int br = (blk / kBlockCols) * kBlock;
++        int bc = (blk % kBlockCols) * kBlock;
+         int e0 = lane_id * 2;
+         int e1 = lane_id * 2 + 1;
+         int r0 = br + e0 / kBlock, c0 = bc + e0 % kBlock;
+@@ -349,15 +358,16 @@ __device__ void smem_cvt_fp32_to_bf16(
+     }
+ }
+ 
+-template <class BF16Layout, class FP32Layout, int D, int NumThreads>
++template <class BF16Layout, class FP32Layout, int Rows, int Cols, int NumThreads>
+ __device__ void smem_cvt_bf16_to_fp32(
+     cutlass::bfloat16_t* __restrict__ bf16_smem,
+     float* __restrict__ fp32_smem,
+     int tid
+ ) {
+     constexpr int kBlock = 8;
+-    constexpr int kBlocksPerDim = D / kBlock;
+-    constexpr int kTotalBlocks = kBlocksPerDim * kBlocksPerDim;
++    constexpr int kBlockRows = Rows / kBlock;
++    constexpr int kBlockCols = Cols / kBlock;
++    constexpr int kTotalBlocks = kBlockRows * kBlockCols;
+     constexpr int kWarpSize = 32;
+ 
+     auto bf16_view = make_tensor(make_smem_ptr(bf16_smem), BF16Layout{});
+@@ -368,8 +378,8 @@ __device__ void smem_cvt_bf16_to_fp32(
+     int num_warps = NumThreads / kWarpSize;
+ 
+     for (int blk = warp_id; blk < kTotalBlocks; blk += num_warps) {
+-        int br = (blk / kBlocksPerDim) * kBlock;
+-        int bc = (blk % kBlocksPerDim) * kBlock;
++        int br = (blk / kBlockCols) * kBlock;
++        int bc = (blk % kBlockCols) * kBlock;
+         int e0 = lane_id * 2;
+         int e1 = lane_id * 2 + 1;
+         int r0 = br + e0 / kBlock, c0 = bc + e0 % kBlock;
+@@ -378,4 +388,3 @@ __device__ void smem_cvt_bf16_to_fp32(
+         fp32_view(r1, c1) = bf16_to_f32(bf16_view(r1, c1));
+     }
+ }
+-
+diff --git a/assignment02/team/c1_flashkda/FlashKDA/setup.py b/assignment02/team/c1_flashkda/FlashKDA/setup.py
+index 76e44ed..1fcc0bb 100644
+--- a/assignment02/team/c1_flashkda/FlashKDA/setup.py
++++ b/assignment02/team/c1_flashkda/FlashKDA/setup.py
+@@ -16,6 +16,13 @@ def get_nvcc_thread_args():
+     return ["--threads", nvcc_threads]
+ 
+ 
++def get_k2_split_flag():
++    split = int(os.getenv("K2_VALUE_SPLIT", "0"))
++    if split not in (0, 1, 2, 4, 8):
++        raise ValueError("K2_VALUE_SPLIT must be one of 0(auto), 1, 2, 4, 8")
++    return f"-DK2_VALUE_SPLIT={split}"
++
++
+ SUPPORTED_CUDA_ARCHS = ["90a", "100a", "103a", "120a"]
+ 
+ 
+@@ -78,6 +85,7 @@ ext_modules = [
+                 '--use_fast_math',
+                 '--ptxas-options=-v,--register-usage-level=10,--warn-on-spills',
+                 '-lineinfo',
++                get_k2_split_flag(),
+                 *get_nvcc_thread_args(),
+                 *get_arch_flags(),
+             ],

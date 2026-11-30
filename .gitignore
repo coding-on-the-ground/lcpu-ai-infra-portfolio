@@ -42,9 +42,19 @@ assignment*/cuda/bin/
 *.cubin
 *.fatbin
 *.sass
+*.so
+assignment02/team/c1_flashkda/FlashKDA/experiments/build_*/
 
 # Misc
 .DS_Store
+.vscode/
+*.zip
+*.tar.gz
+*.ncu-rep
+
+# Local copies and raw profiling output
+assignment02/assignment02/
+assignment02/team/c1_flashkda/results/
 
 # User personal files
 cof.md
