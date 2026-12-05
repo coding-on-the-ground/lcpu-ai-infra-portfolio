@@ -21,6 +21,8 @@
 
 - `assignment01/`：CUDA/SIMT、memory hierarchy、Triton 与 TileLang 基础练习。
 - `assignment02/cuda/`：Blackwell Tensor Core、多级流水与低精度量化。
+- `assignment02/team/`：团队 GPU 推理算子优化任务；包含 FlashKDA 的部署、
+  NCU/SASS 定位、`tcgen05` 正反实验、CTA 并行度重构和报告导航。
 - `assignment02/team/c1_flashkda/FlashKDA/`：已经应用 value-column split 的
   FlashKDA 源码和实验脚本。
 - `assignment02/portfolio/flashkda_value_split/`：最终补丁、独立源码快照、

@@ -7,7 +7,7 @@ int64_t get_workspace_size(
     int64_t H,
     int64_t N = 1
 ) {
-    constexpr int CHUNK = 16;
+    constexpr int CHUNK = KDA_CHUNK;
     constexpr int D = 128;
 
     // Upper bound: each of N sequences adds at most 1 extra tile vs floor division
@@ -17,7 +17,9 @@ int64_t get_workspace_size(
     static_assert(D * 4 % 128 == 0, "g_total size must be 128-byte aligned");
     static_assert(CHUNK * CHUNK * 2 % 128 == 0, "INV/Mqk size must be 128-byte aligned");
 
-    int64_t per_tile_bytes = 3 * CHUNK * D * 2 + D * 4 + 2 * CHUNK * CHUNK * 2;
+    // C32 stores two fp32 exponent-anchor factors instead of one.
+    constexpr int kNGTotal = (KDA_CHUNK == 32) ? 2 : 1;
+    int64_t per_tile_bytes = 3 * CHUNK * D * 2 + kNGTotal * D * 4 + 2 * CHUNK * CHUNK * 2;
 
     // Trailing buffer for the tile prefix-sum (N+1 int32), 128-byte aligned.
     int64_t tile_prefix_bytes = ((N + 1) * 4 + 127) / 128 * 128;
@@ -135,7 +137,7 @@ void fwd(
 
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
-    constexpr int CHUNK = 16;
+    constexpr int CHUNK = KDA_CHUNK;
 
     // Get state pointers (nullptr if not present)
     void const* initial_state_raw = has_state_in ? initial_state->data_ptr() : nullptr;

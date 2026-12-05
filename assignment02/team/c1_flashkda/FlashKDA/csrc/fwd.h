@@ -3,6 +3,10 @@
 
 #include <cutlass/bfloat16.h>
 
+#ifndef KDA_CHUNK
+#define KDA_CHUNK 16
+#endif
+
 template <int D, bool HasStateIn, bool HasStateOut, bool StateFP32, bool IsVarlen>
 void launch_fwd(
     cutlass::bfloat16_t const* q_ptr,

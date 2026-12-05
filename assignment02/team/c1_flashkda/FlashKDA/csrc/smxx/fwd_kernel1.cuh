@@ -11,8 +11,19 @@ struct K1Layouts {
         make_shape(Int<CHUNK>{}, Int<D>{}),
         LayoutLeft{}
     ));
-    using BetaSmemLayout = Layout<Shape<Int<32>>, Stride<Int<1>>>;
+    using TransposedMMALayout = decltype(tile_to_shape(
+        GMMA::Layout_MN_INTER_Atom<cute::bfloat16_t>{},
+        make_shape(Int<D>{}, Int<CHUNK>{}),
+        LayoutRight{}
+    ));
+    // C32 needs 32 token betas plus the up-to-7 element alignment slack.
+    using BetaSmemLayout = Layout<Shape<Int<(KDA_CHUNK == 32 ? 64 : 32)>>, Stride<Int<1>>>;
     using GTotalLayout = Layout<Shape<Int<D>>, Stride<Int<1>>>;
+    using MMALayout16 = decltype(tile_to_shape(
+        GMMA::Layout_K_INTER_Atom<cute::bfloat16_t>{},
+        make_shape(Int<16>{}, Int<D>{}),
+        LayoutLeft{}
+    ));
     using LMLayout = decltype(tile_to_shape(
         GMMA::Layout_K_INTER_Atom<cute::bfloat16_t>{},
         make_shape(Int<CHUNK>{}, Int<CHUNK>{}),
@@ -30,6 +41,11 @@ struct K1Layouts {
         MMALayout{}.layout_a(),
         MMALayout{}.offset(),
         prepend(MMALayout{}.layout_b())
+    ));
+    using TMAKRestoredTransposedLayout = decltype(composition(
+        TransposedMMALayout{}.layout_a(),
+        TransposedMMALayout{}.offset(),
+        prepend(TransposedMMALayout{}.layout_b())
     ));
     using TMAGLayout = decltype(prepend(GLayout{}));
     using TMALMLayout = decltype(composition(
@@ -77,8 +93,15 @@ struct SharedStorageK1 {
     };
     union {
         alignas(128) cute::ArrayEngine<float, cute::cosize_v<GTotalLayout>> dt_bias;  // TMA load target
-        alignas(128) cute::ArrayEngine<float, cute::cosize_v<GTotalLayout>> g_total;
+        // C32 anchor factors: [0]=gt0=e^{C1}, [1]=gt0inv=e^{-C1}, [2]=gt1=e^{loc_last};
+        // C16 uses slot [0] as the single exp'd cumsum total.
+        alignas(128) cute::ArrayEngine<float, 3 * cute::cosize_v<GTotalLayout>> g_total2;
     };
+    // C32: half-0 ki scaled by A_1 (e^{C1}), for the L21/M21 cross-half blocks.
+    // Kept unanchored elsewhere: the raw half-1 ki value e^{-c_j} can exceed
+    // bf16 max, so anchors are applied at mma-fragment load time instead.
+    alignas(128) cute::ArrayEngine<BF16, cute::cosize_v<typename Layouts::MMALayout16>> k_inv_anchor;
+
     alignas(16) cutlass::arch::ClusterTransactionBarrier tma_load_barrier;
 };
 
@@ -110,7 +133,7 @@ template <
     class TmaLoadG,
     class TmaLoadDtBias,
     class TmaStoreWsKD, class TmaStoreWsQD, class TmaStoreWsKR,
-    class TmaStoreWsGT, class TmaStoreWsINV, class TmaStoreWsMqk,
+    class TmaStoreWsGT, class TmaStoreWsGT1, class TmaStoreWsINV, class TmaStoreWsMqk,
     int CHUNK,
     int D,
     int NumThreads,
@@ -126,6 +149,7 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     CUTE_GRID_CONSTANT TmaStoreWsQD const tma_store_ws_qd,
     CUTE_GRID_CONSTANT TmaStoreWsKR const tma_store_ws_kr,
     CUTE_GRID_CONSTANT TmaStoreWsGT const tma_store_ws_gt,
+    CUTE_GRID_CONSTANT TmaStoreWsGT1 const tma_store_ws_gt1,
     CUTE_GRID_CONSTANT TmaStoreWsINV const tma_store_ws_inv,
     CUTE_GRID_CONSTANT TmaStoreWsMqk const tma_store_ws_mqk,
     float scale,
@@ -149,6 +173,7 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     using GTotalLayout = typename Layouts::GTotalLayout;
     using LMLayout = typename Layouts::LMLayout;
     using TransposedLMLayout = typename Layouts::TransposedLMLayout;
+    using MMALayout16 = typename Layouts::MMALayout16;
     using TMAQKLayout = typename Layouts::TMAQKLayout;
     using TMABetaSmemLayout = typename Layouts::TMABetaSmemLayout;
     using TMAVOLayout = typename Layouts::TMAVOLayout;
@@ -156,7 +181,7 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     using TMAGTotalSmemLayout = typename Layouts::TMAGTotalSmemLayout;
     constexpr uint32_t kTmaTransactionBytes =
         uint32_t(cute::cosize_v<QKLayout>) * uint32_t(3 * sizeof(BF16)) +  // q + k + g_bf16
-        uint32_t(32) * uint32_t(sizeof(BF16)) +  // beta (bf16, sigmoid fused)
+        uint32_t(KDA_CHUNK == 32 ? 64 : 32) * uint32_t(sizeof(BF16)) +  // beta (bf16, sigmoid fused)
         uint32_t(D) * uint32_t(sizeof(float));  // dt_bias
 
     // --- shared memory
@@ -323,10 +348,22 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
                 } else {
                     g_val = 0.0f;
                 }
+                if constexpr (CHUNK == 32) {
+                    // 16-token exponent anchor: local cumsum restarts in the
+                    // second half; the half-0 total becomes the log2 anchor C1.
+                    if (row == 16) {
+                        shared_storage.g_total2.begin()[col] = sum;
+                        sum = 0.0f;
+                    }
+                }
                 sum += g_val;
                 g_smem[row * D + col] = sum;
             }
-            shared_storage.g_total.begin()[col] = sum;
+            if constexpr (CHUNK == 32) {
+                shared_storage.g_total2.begin()[2 * D + col] = sum;  // loc_last (half 1)
+            } else {
+                shared_storage.g_total2.begin()[col] = sum;
+            }
         } else {
             int col = compute_tid - 128;
             BF16* k_smem = shared_storage.k.begin();
@@ -347,12 +384,22 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     Tensor k_decayed = make_tensor(make_smem_ptr(shared_storage.k_decayed.begin()), MMALayout{});
     Tensor q_decayed = make_tensor(make_smem_ptr(shared_storage.q_decayed.begin()), MMALayout{});
     Tensor k_inv = make_tensor(make_smem_ptr(shared_storage.k_inv.begin()), MMALayout{});
-    Tensor g_total = make_tensor(make_smem_ptr(shared_storage.g_total.begin()), GTotalLayout{});
+    Tensor k_inv_anchor_t = make_tensor(make_smem_ptr(shared_storage.k_inv_anchor.begin()), MMALayout16{});
+    Tensor g_total = make_tensor(make_smem_ptr(shared_storage.g_total2.begin()), GTotalLayout{});
 
-    // exp_g_total: compute exp(g_total) in smem before decay_apply
+    // exp_g_total: compute exp(g_total) in smem before decay_apply.
+    // C32: slot[0]=gt0=e^{C1}, slot[1]=gt0inv=e^{-C1}, slot[2]=gt1=e^{loc_last}.
     if (compute_tid < 128) {
-        float x = g_total(compute_tid);
-        g_total(compute_tid) = ex2_approx_ftz_f32(x);
+        if constexpr (CHUNK == 32) {
+            float c1 = shared_storage.g_total2.begin()[compute_tid];
+            float loc = shared_storage.g_total2.begin()[2 * D + compute_tid];
+            shared_storage.g_total2.begin()[compute_tid] = ex2_approx_ftz_f32(c1);
+            shared_storage.g_total2.begin()[D + compute_tid] = ex2_approx_ftz_f32(-c1);
+            shared_storage.g_total2.begin()[2 * D + compute_tid] = ex2_approx_ftz_f32(loc);
+        } else {
+            float x = g_total(compute_tid);
+            g_total(compute_tid) = ex2_approx_ftz_f32(x);
+        }
     }
     __syncthreads();
 
@@ -446,10 +493,15 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
                 Tensor r_kd = make_tensor_like<BF16>(s_kd);
                 #pragma unroll
                 for (int v = 0; v < 2; ++v) {
-                    float g = reg_g[tile_idx][v];
+                    float gv = reg_g[tile_idx][v];
                     BF16 q = reg_q[tile_idx][v];
                     BF16 k = reg_k[tile_idx][v];
-                    BF16 exp_cumsum = BF16(ex2_approx_ftz_f32(g));
+                    BF16 exp_cumsum = BF16(ex2_approx_ftz_f32(gv));
+                    // Anchors (A_1 = e^{C1}) are NOT applied here: the raw
+                    // half-1 ki can exceed bf16 range, so all smem/workspace
+                    // values stay unanchored and the anchors are applied at
+                    // mma-fragment load time (K1 L21/M21 use k_inv_anchor;
+                    // K2 scales the half-1 kd/qd and half-0 kr fragments).
                     r_qd(0, v) = q * exp_cumsum * BF16(scale);
                     r_kd(0, v) = k * exp_cumsum;
                 }
@@ -458,16 +510,36 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
 
                 Tensor r_ki = make_tensor_like<BF16>(s_ki);
                 Tensor r_kr = make_tensor_like<BF16>(s_kr);
+                Tensor r_kia = make_tensor_like<BF16>(s_ki);
                 #pragma unroll
                 for (int v = 0; v < 2; ++v) {
-                    float g = reg_g[tile_idx][v];
+                    float gv = reg_g[tile_idx][v];
                     BF16 k = reg_k[tile_idx][v];
-                    BF16 inv_cumsum = BF16(ex2_approx_ftz_f32(-g));
-                    r_ki(0, v) = k * inv_cumsum;
-                    r_kr(0, v) = k * inv_cumsum * BF16(reg_gt[tile_idx][v]);
+                    BF16 inv_cumsum = BF16(ex2_approx_ftz_f32(-gv));
+                    if constexpr (CHUNK == 32) {
+                        int row = m_blk + ((warp_id + g) % 8);
+                        int col = n_blk + g * 8 + 2 * t + v;
+                        float* gtf = shared_storage.g_total2.begin();
+                        r_ki(0, v) = k * inv_cumsum;
+                        r_kr(0, v) = k * inv_cumsum * BF16(gtf[2 * D + col]);  // gt1
+                        // Half-0 ki with the A_1 factor, for L21/M21.
+                        r_kia(0, v) = (row < 16) ? k * inv_cumsum * BF16(gtf[col])
+                                                : BF16(0.0f);
+                    } else {
+                        r_ki(0, v) = k * inv_cumsum;
+                        r_kr(0, v) = k * inv_cumsum * BF16(reg_gt[tile_idx][v]);
+                    }
                 }
                 cute::copy(AutoVectorizingCopy{}, r_ki, s_ki);
                 cute::copy(AutoVectorizingCopy{}, r_kr, s_kr);
+                if constexpr (CHUNK == 32) {
+                    int row = m_blk + ((warp_id + g) % 8);
+                    if (row < 16) {
+                        Tensor tile_kia = local_tile(k_inv_anchor_t, vec8_2d, make_coord(row, col_tile));
+                        Tensor s_kia = local_tile(tile_kia, thr2_2d, make_coord(0, t));
+                        cute::copy(AutoVectorizingCopy{}, r_kia, s_kia);
+                    }
+                }
             }
         }
 
@@ -479,10 +551,40 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
     Tensor L_fp16 = make_tensor(make_smem_ptr(reinterpret_cast<FP16*>(shared_storage.L.begin())), LMLayout{});
 
 // L_Mqk
-    if (compute_tid < 32) {
-        mma_m16n16_bf16bf16fp16_1warp(k_decayed, k_inv, L_fp16, compute_tid);
-    } else if (compute_tid >= 32 && compute_tid < 64) {
-        mma_m16n16_bf16bf16bf16_1warp(q_decayed, k_inv, Mqk, compute_tid - 32);
+    if constexpr (CHUNK == 32) {
+        // Block structure of the 32x32 chunk matrices: only the lower/tril
+        // blocks of L are ever used (L11, L21, L22) and only the tril blocks
+        // of Mqk (M11, M21, M22).  Six 16x16x128 block GEMMs on three warps.
+        auto blkA0 = local_tile(k_decayed, make_shape(Int<16>{}, Int<D>{}), make_coord(0, 0));
+        auto blkA1 = local_tile(k_decayed, make_shape(Int<16>{}, Int<D>{}), make_coord(1, 0));
+        auto blkQ0 = local_tile(q_decayed, make_shape(Int<16>{}, Int<D>{}), make_coord(0, 0));
+        auto blkQ1 = local_tile(q_decayed, make_shape(Int<16>{}, Int<D>{}), make_coord(1, 0));
+        auto blkB0 = local_tile(k_inv, make_shape(Int<16>{}, Int<D>{}), make_coord(0, 0));
+        auto blkB1 = local_tile(k_inv, make_shape(Int<16>{}, Int<D>{}), make_coord(1, 0));
+        auto L00 = local_tile(L_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(0, 0));
+        auto L11 = local_tile(L_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 1));
+        auto L10 = local_tile(L_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 0));
+        auto M00 = local_tile(Mqk, make_shape(Int<16>{}, Int<16>{}), make_coord(0, 0));
+        auto M10 = local_tile(Mqk, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 0));
+        auto M11 = local_tile(Mqk, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 1));
+        if (compute_tid < 32) {
+            mma_m16n16_bf16bf16fp16_1warp(blkA0, blkB0, L00, compute_tid);
+            mma_m16n16_bf16bf16fp16_1warp(blkA1, blkB1, L11, compute_tid);
+        } else if (compute_tid < 64) {
+            int tid = compute_tid - 32;
+            mma_m16n16_bf16bf16fp16_1warp(blkA1, k_inv_anchor_t, L10, tid);
+            mma_m16n16_bf16bf16bf16_1warp(blkQ0, blkB0, M00, tid);
+        } else if (compute_tid < 96) {
+            int tid = compute_tid - 64;
+            mma_m16n16_bf16bf16bf16_1warp(blkQ1, k_inv_anchor_t, M10, tid);
+            mma_m16n16_bf16bf16bf16_1warp(blkQ1, blkB1, M11, tid);
+        }
+    } else {
+        if (compute_tid < 32) {
+            mma_m16n16_bf16bf16fp16_1warp(k_decayed, k_inv, L_fp16, compute_tid);
+        } else if (compute_tid >= 32 && compute_tid < 64) {
+            mma_m16n16_bf16bf16bf16_1warp(q_decayed, k_inv, Mqk, compute_tid - 32);
+        }
     }
     __syncthreads();
 
@@ -492,25 +594,48 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
 // tril_IL + INV = I - L (merged, same thread same element)
     if (compute_tid < 256) {
         const int col_block_size = 8;
-        int block_idx = compute_tid / (CHUNK * col_block_size);
-        int i = (compute_tid / col_block_size) % CHUNK;
-        int j = compute_tid % col_block_size + block_idx * col_block_size;
-        if (i <= j) {
-            L_fp16(i, j) = FP16::bitcast(0);
-        } else {
-            L_fp16(i, j) = L_fp16(i, j) * FP16(sigmoid_tanh_approx_f32(float(beta_tile(beta_smem_offset + i))));
+        constexpr int N_ELEMS = (CHUNK * CHUNK) / 256;
+        #pragma unroll
+        for (int e = 0; e < N_ELEMS; ++e) {
+            int idx = e * 256 + compute_tid;
+            int block_idx = idx / (CHUNK * col_block_size);
+            int i = (idx / col_block_size) % CHUNK;
+            int j = idx % col_block_size + block_idx * col_block_size;
+            if (i <= j) {
+                L_fp16(i, j) = FP16::bitcast(0);
+            } else {
+                L_fp16(i, j) = L_fp16(i, j) * FP16(sigmoid_tanh_approx_f32(float(beta_tile(beta_smem_offset + i))));
+            }
+            if (i < j) {
+                Mqk(i, j) = BF16::bitcast(0);
+            }
+            // INV = I - L (same thread reads L(i,j) it just wrote)
+            FP16 x = L_fp16(i, j);
+            INV_fp16(i, j) = (i == j ? FP16(1.0f) - x : -x);
         }
-        if (i < j) {
-            Mqk(i, j) = BF16::bitcast(0);
-        }
-        // INV = I - L (same thread reads L(i,j) it just wrote)
-        FP16 x = L_fp16(i, j);
-        INV_fp16(i, j) = (i == j ? FP16(1.0f) - x : -x);
     }
     __syncthreads();
 
 // inv (Neumann series, fused in registers)
-    neumann_inv_fused_1warp(L_fp16, INV_fp16, INV, compute_tid);
+    if constexpr (CHUNK == 32) {
+        // Block-triangular inverse: two 16x16 Neumanns in parallel
+        // (warp 0: INV11, warp 1: INV22), then the sandwich
+        // INV21 = -INV22 @ L21 @ INV11 (warp 0).
+        auto L11 = local_tile(L_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(0, 0));
+        auto L22 = local_tile(L_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 1));
+        auto INV11_v = local_tile(INV_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(0, 0));
+        auto INV22_v = local_tile(INV_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 1));
+        auto INV11b = local_tile(INV, make_shape(Int<16>{}, Int<16>{}), make_coord(0, 0));
+        auto INV22b = local_tile(INV, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 1));
+        neumann_inv_fused_1warp(L11, INV11_v, INV11b, compute_tid);
+        neumann_inv_fused_1warp(L22, INV22_v, INV22b, compute_tid - 32);
+        __syncthreads();
+        auto L21 = local_tile(L_fp16, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 0));
+        auto INV21b = local_tile(INV, make_shape(Int<16>{}, Int<16>{}), make_coord(1, 0));
+        sandwich_inv_fused_1warp(L21, INV11_v, INV22_v, INV21b, compute_tid);
+    } else {
+        neumann_inv_fused_1warp(L_fp16, INV_fp16, INV, compute_tid);
+    }
     // Fence + sync combined: completion + TMA visibility
     cutlass::arch::fence_view_async_shared();
     __syncthreads();
@@ -540,25 +665,45 @@ __global__ void __launch_bounds__(NumThreads, 8) _flash_kda_fwd_prepare(
         }
         // Store k_restored
         {
+#if K2_TCGEN05_DIRECT_A
+            // Persist [D,CHUNK] so K2's TMA producer can place the operand
+            // directly in the K-major layout required by tcgen05.  The
+            // transposed view is only a view of the existing K1 smem tile;
+            // this adds no data-movement pass in K1.
+            using KRT = typename Layouts::TransposedMMALayout;
+            using TMAKRT = typename Layouts::TMAKRestoredTransposedLayout;
+            auto g_ws = tma_store_ws_kr.get_tma_tensor(make_shape(H * total_tiles, D, CHUNK));
+            auto ws_off = g_ws.layout()(ws_idx, 0, 0);
+            Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
+                make_layout(make_shape(Int<1>{}, Int<D>{}, Int<CHUNK>{}), stride(g_ws.layout())));
+            Tensor s_kr = make_tensor(make_smem_ptr(shared_storage.k_restored.begin()), TMAKRT{});
+#else
             auto g_ws = tma_store_ws_kr.get_tma_tensor(make_shape(H * total_tiles, CHUNK, D));
             auto ws_off = g_ws.layout()(ws_idx, 0, 0);
             Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
                 make_layout(make_shape(Int<1>{}, Int<CHUNK>{}, Int<D>{}), stride(g_ws.layout())));
             Tensor s_kr = make_tensor(make_smem_ptr(shared_storage.k_restored.begin()), TMAVOLayout{});
+#endif
             auto cta_tma = tma_store_ws_kr.get_slice(Int<0>{});
             cute::copy(tma_store_ws_kr, cta_tma.partition_S(s_kr), cta_tma.partition_D(g_ws_tile));
             tma_store_arrive();
         }
-        // Store g_total [D] float
+        // Store g_total [D] float (C32: two anchor factors, gt0 and gt1)
         {
             auto g_ws = tma_store_ws_gt.get_tma_tensor(make_shape(H * total_tiles, D));
             auto ws_off = g_ws.layout()(ws_idx, 0);
             Tensor g_ws_tile = make_tensor(g_ws.data() + ws_off,
                 make_layout(make_shape(Int<1>{}, Int<D>{}), stride(g_ws.layout())));
-            Tensor s_gt = make_tensor(make_smem_ptr(shared_storage.g_total.begin()), TMAGTotalSmemLayout{});
+            Tensor s_gt = make_tensor(make_smem_ptr(shared_storage.g_total2.begin()), TMAGTotalSmemLayout{});
             auto cta_tma = tma_store_ws_gt.get_slice(Int<0>{});
             cute::copy(tma_store_ws_gt, cta_tma.partition_S(s_gt), cta_tma.partition_D(g_ws_tile));
             tma_store_arrive();
+            if constexpr (CHUNK == 32) {
+                Tensor s_gt1 = make_tensor(
+                    make_smem_ptr(shared_storage.g_total2.begin() + 2 * D), TMAGTotalSmemLayout{});
+                cute::copy(tma_store_ws_gt1, cta_tma.partition_S(s_gt1), cta_tma.partition_D(g_ws_tile));
+                tma_store_arrive();
+            }
         }
         // Store INV [CHUNK, CHUNK] bf16
         {

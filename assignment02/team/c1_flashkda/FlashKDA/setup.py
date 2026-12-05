@@ -23,6 +23,38 @@ def get_k2_split_flag():
     return f"-DK2_VALUE_SPLIT={split}"
 
 
+def get_chunk_flag():
+    chunk = int(os.getenv("KDA_CHUNK", "16"))
+    if chunk not in (16, 32):
+        raise ValueError("KDA_CHUNK must be one of 16, 32")
+    return f"-DKDA_CHUNK={chunk}"
+
+
+def get_tcgen05_flag():
+    # tcgen05 Phase-6 state update (SM100/103 only).  Two builds (flag
+    # on/off) give the same-batch HMMA-vs-tcgen05 A/B.
+    return "-DK2_TCGEN05_PHASE6=1" if is_flag_set("FLASH_KDA_TCGEN05_PHASE6") else "-DK2_TCGEN05_PHASE6=0"
+
+
+def get_tcgen05_direct_a_flag():
+    # Store K_restored transposed in the K1 workspace and let the K2 TMA
+    # producer place it directly in tcgen05's canonical A layout.
+    return "-DK2_TCGEN05_DIRECT_A=1" if is_flag_set("FLASH_KDA_TCGEN05_DIRECT_A") else "-DK2_TCGEN05_DIRECT_A=0"
+
+
+def get_k2_stage_flags():
+    input_stages = int(os.getenv("K2_INPUT_STAGES", "3"))
+    output_stages = int(os.getenv("K2_OUTPUT_STAGES", "2"))
+    if input_stages not in (2, 3, 4):
+        raise ValueError("K2_INPUT_STAGES must be one of 2, 3, 4")
+    if output_stages not in (1, 2, 3):
+        raise ValueError("K2_OUTPUT_STAGES must be one of 1, 2, 3")
+    return [
+        f"-DK2_INPUT_STAGES={input_stages}",
+        f"-DK2_OUTPUT_STAGES={output_stages}",
+    ]
+
+
 SUPPORTED_CUDA_ARCHS = ["90a", "100a", "103a", "120a"]
 
 
@@ -73,7 +105,7 @@ ext_modules = [
             os.path.join(this_dir, 'csrc'),
         ],
         extra_compile_args={
-            'cxx': ['-O3', '-Wno-psabi'],
+            'cxx': ['-O3', '-Wno-psabi', get_chunk_flag()],
             'nvcc': [
                 '-O3',
                 '-U__CUDA_NO_HALF_OPERATORS__',
@@ -86,6 +118,10 @@ ext_modules = [
                 '--ptxas-options=-v,--register-usage-level=10,--warn-on-spills',
                 '-lineinfo',
                 get_k2_split_flag(),
+                get_chunk_flag(),
+                get_tcgen05_flag(),
+                get_tcgen05_direct_a_flag(),
+                *get_k2_stage_flags(),
                 *get_nvcc_thread_args(),
                 *get_arch_flags(),
             ],

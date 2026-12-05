@@ -26,9 +26,9 @@ void launch_fwd(
     cudaStream_t stream
 ) {
     using BF16 = cutlass::bfloat16_t;
-    constexpr int kInputStages = 3;
-    constexpr int kOutputStages = 2;
-    constexpr int CHUNK = 16;
+    constexpr int kInputStages = K2_INPUT_STAGES;
+    constexpr int kOutputStages = K2_OUTPUT_STAGES;
+    constexpr int CHUNK = KDA_CHUNK;
 
     using K1L = K1Layouts<D, CHUNK>;
     using WS = WorkspaceSizes<CHUNK, D>;
@@ -38,6 +38,7 @@ void launch_fwd(
     using TMAGLayout = typename K1L::TMAGLayout;
     using TMABetaSmemLayout = typename K1L::TMABetaSmemLayout;
     using TMAVOLayout = typename K1L::TMAVOLayout;
+    using TMAKRestoredTransposedLayout = typename K1L::TMAKRestoredTransposedLayout;
     using TMALMLayout = typename K1L::TMALMLayout;
     using TMAGTotalSmemLayout = typename K1L::TMAGTotalSmemLayout;
 
@@ -67,8 +68,20 @@ void launch_fwd(
 
     auto ws_kd_gmem_layout = make_layout(make_shape(int(n_ht), CHUNK, D), LayoutRight{});
     auto ws_qd_gmem_layout = ws_kd_gmem_layout;
+#if K2_TCGEN05_DIRECT_A
+    // Store K^R physically D-major within each [D,CHUNK] tile.  TMA does not
+    // perform a free major-axis transpose: both the K1 store descriptor and
+    // the K2 load descriptor require the contiguous global dimension to
+    // match the contiguous logical dimension of their shared-memory layout.
+    // The allocation size is unchanged; only the per-tile physical order is.
+    auto ws_kr_gmem_layout = make_layout(
+        make_shape(int(n_ht), D, CHUNK), make_stride(D * CHUNK, 1, D));
+#else
     auto ws_kr_gmem_layout = ws_kd_gmem_layout;
-    auto ws_gt_gmem_layout = make_layout(make_shape(int(n_ht), D), LayoutRight{});
+#endif
+    constexpr int NGT = (KDA_CHUNK == 32) ? 2 : 1;
+    // C32 interleaves two anchor factors per tile: gt0 at [i,0,:], gt1 at [i,1,:].
+    auto ws_gt_gmem_layout = make_layout(make_shape(int(n_ht), D), make_stride(NGT * D, 1));
     auto ws_lm_gmem_layout = make_layout(make_shape(int(n_ht), CHUNK, CHUNK), LayoutRight{});
 
     Tensor m_ws_kd  = make_tensor(make_gmem_ptr(ws_kd), ws_kd_gmem_layout);
@@ -92,8 +105,15 @@ void launch_fwd(
 
     auto tma_store_ws_kd  = make_tma_copy(SM90_TMA_STORE{}, m_ws_kd, TMAVOLayout{});
     auto tma_store_ws_qd  = make_tma_copy(SM90_TMA_STORE{}, m_ws_qd, TMAVOLayout{});
+#if K2_TCGEN05_DIRECT_A
+    auto tma_store_ws_kr  = make_tma_copy(
+        SM90_TMA_STORE{}, m_ws_kr, TMAKRestoredTransposedLayout{});
+#else
     auto tma_store_ws_kr  = make_tma_copy(SM90_TMA_STORE{}, m_ws_kr, TMAVOLayout{});
+#endif
     auto tma_store_ws_gt  = make_tma_copy(SM90_TMA_STORE{}, m_ws_gt, TMAGTotalSmemLayout{});
+    Tensor m_ws_gt1 = make_tensor(make_gmem_ptr(ws_gt + D), ws_gt_gmem_layout);
+    auto tma_store_ws_gt1 = make_tma_copy(SM90_TMA_STORE{}, m_ws_gt1, TMAGTotalSmemLayout{});
     auto tma_store_ws_inv = make_tma_copy(SM90_TMA_STORE{}, m_ws_inv, TMALMLayout{});
     auto tma_store_ws_mqk = make_tma_copy(SM90_TMA_STORE{}, m_ws_mqk, TMALMLayout{});
 
@@ -109,7 +129,8 @@ void launch_fwd(
             decltype(tma_load_beta),
             decltype(tma_load_g), decltype(tma_load_dt_bias),
             decltype(tma_store_ws_kd), decltype(tma_store_ws_qd), decltype(tma_store_ws_kr),
-            decltype(tma_store_ws_gt), decltype(tma_store_ws_inv), decltype(tma_store_ws_mqk),
+            decltype(tma_store_ws_gt), decltype(tma_store_ws_gt1),
+            decltype(tma_store_ws_inv), decltype(tma_store_ws_mqk),
             CHUNK, D, kK1Threads, IsVarlen
         >;
 
@@ -127,7 +148,7 @@ void launch_fwd(
             tma_load_q, tma_load_k, tma_load_beta,
             tma_load_g, tma_load_dt_bias,
             tma_store_ws_kd, tma_store_ws_qd, tma_store_ws_kr,
-            tma_store_ws_gt, tma_store_ws_inv, tma_store_ws_mqk,
+            tma_store_ws_gt, tma_store_ws_gt1, tma_store_ws_inv, tma_store_ws_mqk,
             scale, T_total, H, N, cu_seqlens_ptr, total_tiles,
             A_log_ptr, gate_scale, ws_tile_prefix
         );
@@ -144,13 +165,20 @@ void launch_fwd(
         using TMAStateSmemLayout = typename K2L::TMAStateSmemLayout;
         using TMAFP32StateSmemLayout = typename K2L::TMAFP32StateSmemLayout;
         using K2TMAVOLayout = typename K2L::TMAVOLayout;
+        using K2TMATCGenALayout = typename K2L::TMATCGenALayout;
 
         auto tma_load_v = make_tma_copy(SM90_TMA_LOAD{}, m_v, K2TMAVOLayout{});
         auto tma_load_beta2 = make_tma_copy(SM90_TMA_LOAD{}, m_beta, TMABetaSmemLayout{});
         auto tma_load_ws_kd = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kd, TMAVOLayout{});
         auto tma_load_ws_qd = make_tma_copy(SM90_TMA_LOAD{}, m_ws_qd, TMAVOLayout{});
+#if K2_TCGEN05_DIRECT_A
+        auto tma_load_ws_kr = make_tma_copy(
+            SM90_TMA_LOAD{}, m_ws_kr, K2TMATCGenALayout{});
+#else
         auto tma_load_ws_kr = make_tma_copy(SM90_TMA_LOAD{}, m_ws_kr, TMAVOLayout{});
+#endif
         auto tma_load_ws_gt = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt, TMAGTotalSmemLayout{});
+        auto tma_load_ws_gt1 = make_tma_copy(SM90_TMA_LOAD{}, m_ws_gt1, TMAGTotalSmemLayout{});
         auto tma_load_ws_inv = make_tma_copy(SM90_TMA_LOAD{}, m_ws_inv, TMALMLayout{});
         auto tma_load_ws_mqk = make_tma_copy(SM90_TMA_LOAD{}, m_ws_mqk, TMALMLayout{});
         auto tma_store_out = make_tma_copy(SM90_TMA_STORE{}, m_out, K2TMAVOLayout{});
@@ -189,10 +217,11 @@ void launch_fwd(
         using SharedStorageK2T = SharedStorageK2<K2L, kInputStages, kOutputStages>;
         int smem_size_k2 = sizeof(SharedStorageK2T);
 
-        auto kernel2 = _flash_kda_fwd_recurrence<
+        constexpr auto kernel2 = &_flash_kda_fwd_recurrence<
             decltype(tma_load_v), decltype(tma_load_beta2),
             decltype(tma_load_ws_kd), decltype(tma_load_ws_qd), decltype(tma_load_ws_kr),
-            decltype(tma_load_ws_gt), decltype(tma_load_ws_inv), decltype(tma_load_ws_mqk),
+            decltype(tma_load_ws_gt), decltype(tma_load_ws_gt1),
+            decltype(tma_load_ws_inv), decltype(tma_load_ws_mqk),
             decltype(tma_load_initial_state),
             decltype(tma_store_final_state),
             decltype(tma_store_out),
@@ -208,7 +237,7 @@ void launch_fwd(
         kernel2<<<grid_k2, block_k2, smem_size_k2, stream>>>(
             tma_load_v, tma_load_beta2,
             tma_load_ws_kd, tma_load_ws_qd, tma_load_ws_kr,
-            tma_load_ws_gt, tma_load_ws_inv, tma_load_ws_mqk,
+            tma_load_ws_gt, tma_load_ws_gt1, tma_load_ws_inv, tma_load_ws_mqk,
             tma_load_initial_state,
             tma_store_final_state,
             tma_store_out,
@@ -220,7 +249,8 @@ void launch_fwd(
         // B300 (148 SM) rule derived from CTA-wave boundary scans. Keep split=4
         // out of the production set: it was dominated by 1, 2, or 8 throughout.
         int independent_chains = N * H;
-        // B300 dense edge scan: split=8 wins through 37 chains and loses at 38.
+        // Dense B300 edge scan places the split-8 -> split-2 crossover
+        // between 37 and 38 chains (the next CTA-wave step starts at 38).
         if (independent_chains <= 37) {
             launch_k2.template operator()<8>();
         } else if (independent_chains <= 72) {
